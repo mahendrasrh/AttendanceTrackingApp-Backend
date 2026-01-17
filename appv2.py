@@ -123,44 +123,32 @@ def admin_required(f):
             return result
         
         # Now check for 'admin' role in the roles array
-        if 'admin' not in request.current_user.get('roles', []):
+        if 'admin' not in request.current_user.get('role', []):
             return jsonify({'message': 'Authorization failed: Admin privileges required'}), 403
             
         return f(*args, **kwargs)
     return decorated
 
-def team_required(required_teams):
-    """
-    Decorator to check if the user belongs to any of the specified teams/roles.
-    required_teams must be a list of strings (e.g., ['hr_team', 'finance_team'])
-    """
+def team_required(allowed_roles):
     def decorator(f):
         @wraps(f)
         def decorated_function(*args, **kwargs):
-            # 1. First, verify the JWT is valid (re-use token_required logic)
-            # This is a common pattern to ensure the token is authenticated before checking specific roles
-            result = token_required(f)(*args, **kwargs)
-            
-            # Check if token_required returned an error response
-            if isinstance(result, tuple) and len(result) == 2 and isinstance(result[1], int):
-                return result
-                
-            user_roles = request.current_user.get('roles', [])
-            
-            # 2. Check for intersection: Does the user have any of the required teams?
-            is_authorized = any(team in user_roles for team in required_teams)
-            
-            # 3. Admins are generally granted access to all team-required routes
-            if 'admin' in user_roles:
-                is_authorized = True
+            # Get the role from the current user (singular as requested)
+            user_role = request.current_user.get('role')
 
-            if not is_authorized:
-                return jsonify({'message': f'Authorization failed: Required teams ({", ".join(required_teams)}) access denied.'}), 403
+            # Ensure we handle both string and list formats safely
+            if isinstance(user_role, list):
+                has_access = any(r in allowed_roles for r in user_role)
+            else:
+                has_access = user_role in allowed_roles
+
+            if not has_access:
+                app.logger.warning(f"Unauthorized access attempt by {request.current_user.get('employee_id')}")
+                return jsonify({"message": "Access Denied: Insufficient Permissions"}), 403
             
             return f(*args, **kwargs)
         return decorated_function
     return decorator
-
     
 # --- Tenant and User Registration Routes ---
 
@@ -279,6 +267,7 @@ def login():
     return jsonify({'message': 'Login failed: Invalid credentials'}), 401
 
 @app.route('/api/onboard_employee', methods=['POST'])
+@token_required
 @team_required(['admin','hr_team'])
 def onboard_employee():
     """
@@ -865,7 +854,7 @@ def get_pending_leave_requests():
         return jsonify({"error": "Database connection not established."}), 500
 
     tenant_id = request.current_user.get('tenant_id')
-    user_roles = request.current_user.get('roles', [])
+    user_roles = request.current_user.get('role', [])
     current_emp_id = request.current_user.get('employee_id')
 
     # Base query: only pending requests for this tenant
@@ -907,7 +896,7 @@ def approve_leave_request():
     
     # Get Manager's identity from JWT
     current_emp_id = request.current_user.get('employee_id')
-    user_roles = request.current_user.get('roles', [])
+    user_roles = request.current_user.get('role', [])
     now_str = datetime.now(timezone.utc).isoformat()
 
     if not request_id or not decision:
@@ -1019,83 +1008,226 @@ def location_ping():
         return jsonify({"error": "Internal server error while processing ping."}), 500
 
 
-@app.route('/api/tracking/route/<attendance_id>', methods=['GET'])
+@app.route('/api/attendance_list', methods=['GET'])
 @token_required
-@team_required(['admin', 'hr_team', 'manager']) 
-def get_shift_route(attendance_id):
-    if client is None or db is None:
-        app.logger.critical("Database connection failure in get_shift_route")
-        return jsonify({"error": "Database connection not established."}), 500
-
+@team_required(['admin', 'manager']) # Added security to block regular users
+def get_attendance_list():
+    """
+    Returns a list of attendance records.
+    - Admins: See everyone in the organization.
+    - Managers: See only their direct reports.
+    """
+    tenant_id = request.current_user.get('tenant_id')
+    user_role = request.current_user.get('role', "") 
     current_emp_id = request.current_user.get('employee_id')
-    user_roles = request.current_user.get('role',[])
-    print("current_emp_id",current_emp_id)
-    print(user_roles)
+    
+    # Default to today's date if no date is provided in the URL
+    target_date = request.args.get('date', datetime.now(timezone.utc).strftime('%Y-%m-%d'))
+
+    # Base query restricted by Tenant
+    query = {
+        "tenant_id": tenant_id, 
+        "clock_in_date": target_date
+    }
 
     try:
-        # 1. Fetch the shift record
-        try:
-            shift = attendance_collection.find_one({"_id": ObjectId(attendance_id)})
-        except Exception:
-            return jsonify({"message": "Invalid ID format"}), 400
-
-        if not shift:
-            return jsonify({"message": "Shift not found"}), 404
-
-        # 2. THE LOGIC CHECK
-        # Gate A: Is the user HR or Admin? (They get a "Pass")
-        # is_hr_or_admin = any(role in ['admin', 'hr_team'] for role in user_roles)
+        # Check if role is admin (handles string or list formats)
+        is_admin = user_role == 'admin' or (isinstance(user_role, list) and 'admin' in user_role)
         
-        # Gate B: If NOT HR/Admin, check if they are the SPECIFIC manager
-        if  user_roles=="admin":
-            target_emp = employees_collection.find_one(
-                {"employee_id": shift['employee_id'], "tenant_id": shift['tenant_id']}
+        # 1. Logic for Managers (Non-Admins)
+        if not is_admin:
+            # Find all employees who report to this manager
+            my_team = list(employees_collection.find(
+                {"reports_to_employee_ids": current_emp_id, "tenant_id": tenant_id},
+                {"employee_id": 1}
+            ))
+            team_ids = [emp['employee_id'] for emp in my_team]
+            
+            # Managers should also be able to see their own record in the list
+            team_ids.append(current_emp_id) 
+            
+            # Apply the filter so they only see their people
+            query["employee_id"] = {"$in": team_ids}
+
+        # 2. Fetch logs from database
+        logs = list(attendance_collection.find(query).sort("clock_in_time", -1))
+        
+        output = []
+        for log in logs:
+            # Fetch profile to get the display name
+            emp_profile = employees_collection.find_one(
+                {"employee_id": log['employee_id'], "tenant_id": tenant_id}, 
+                {"name": 1}
             )
             
-            # # Check the matrix reporting array
-            # managers_list = target_emp.get('reports_to_employee_ids', [])
+            output.append({
+                "attendance_id": str(log['_id']), # Used for the lat/long detail view
+                "employee_id": log['employee_id'],
+                "employee_name": emp_profile.get('name', 'Unknown') if emp_profile else 'Unknown',
+                "clock_in": log['clock_in_time'],
+                "clock_out": log.get('clock_out_time', 'Active'),
+                "status": log['status']
+            })
             
-            # if current_emp_id not in managers_list:
-            #     app.logger.warning(f"Unauthorized tracking attempt: {current_emp_id} tried to view {shift['employee_id']}")
-            #     return jsonify({"message": "Access Denied: You do not manage this employee."}), 403
-
-        # 3. Fetch Pings and Construct Path
-        pings = list(db.location_pings.find({"attendance_id": ObjectId(attendance_id)}).sort("timestamp", 1))
-
-        path = []
-        # Start
-        path.append({
-            "time": shift['clock_in_time'], 
-            "lat": shift['location_in']['coordinates'][1], 
-            "lng": shift['location_in']['coordinates'][0], 
-            "type": "START"
-        })
-        
-        # Intermediate
-        for p in pings:
-            path.append({
-                "time": p['timestamp'], 
-                "lat": p['location']['coordinates'][1], 
-                "lng": p['location']['coordinates'][0], 
-                "type": "PING"
-            })
-        
-        # End
-        if shift.get('clock_out_time'):
-            path.append({
-                "time": shift['clock_out_time'], 
-                "lat": shift['location_out']['coordinates'][1], 
-                "lng": shift['location_out']['coordinates'][0], 
-                "type": "END"
-            })
-
-        return jsonify({"attendance_id": attendance_id, "route": path}), 200
+        return jsonify(output), 200
 
     except Exception as e:
-        app.logger.error(f"Critical error in /api/tracking/route: {str(e)}")
+        app.logger.error(f"Error in attendance_list: {str(e)}")
+        return jsonify({"error": "Internal server error"}), 500
+
+@app.route('/api/employee_route/<attendance_id>', methods=['GET'])
+@token_required
+@team_required(['admin', 'manager'])  # This ensures only higher roles can access
+def get_employee_route(attendance_id):
+    """
+    Returns every recorded lat/long point for a specific attendance session.
+    Restricted to Admin and Manager view.
+    """
+    current_emp_id = request.current_user.get('employee_id')
+    user_role = request.current_user.get('role', "")
+    tenant_id = request.current_user.get('tenant_id')
+
+    try:
+        # 1. Fetch the main attendance record
+        shift = attendance_collection.find_one({
+            "_id": ObjectId(attendance_id),
+            "tenant_id": tenant_id
+        })
+        
+        if not shift:
+            return jsonify({"message": "Attendance record not found."}), 404
+
+        # 2. MANAGER-SPECIFIC SECURITY CHECK
+        # If the user is a manager (and NOT an admin), check if they manage this employee
+        if user_role == 'manager' or 'manager' in user_role:
+            if user_role != 'admin': # Double check they aren't also an admin
+                target_emp = employees_collection.find_one({"employee_id": shift['employee_id']})
+                managers_list = target_emp.get('reports_to_employee_ids', [])
+                
+                if current_emp_id not in managers_list:
+                    return jsonify({"message": "Access Denied: This employee does not report to you."}), 403
+
+        # 3. Get all location pings (Breadcrumbs)
+        pings = list(db.location_pings.find(
+            {"attendance_id": ObjectId(attendance_id)}
+        ).sort("timestamp", 1))
+
+        # 4. Construct the Lat/Long List for the Frontend
+        coordinates_list = []
+        
+        # Initial Clock-In
+        if shift.get('location_in'):
+            coordinates_list.append({
+                "lat": shift['location_in']['coordinates'][1],
+                "lng": shift['location_in']['coordinates'][0],
+                "time": shift['clock_in_time'],
+                "label": "Clock In"
+            })
+
+        # Periodic Pings
+        for p in pings:
+            coordinates_list.append({
+                "lat": p['location']['coordinates'][1],
+                "lng": p['location']['coordinates'][0],
+                "time": p['timestamp'],
+                "label": "Ping"
+            })
+
+        # Clock-Out
+        if shift.get('location_out'):
+            coordinates_list.append({
+                "lat": shift['location_out']['coordinates'][1],
+                "lng": shift['location_out']['coordinates'][0],
+                "time": shift['clock_out_time'],
+                "label": "Clock Out"
+            })
+
+        return jsonify({
+            "employee_id": shift['employee_id'],
+            "attendance_id": attendance_id,
+            "points_captured": len(coordinates_list),
+            "coordinates": coordinates_list
+        }), 200
+
+    except Exception as e:
+        app.logger.error(f"Error in route details: {str(e)}")
         return jsonify({"error": "Internal server error"}), 500
 
 
+@app.route('/api/employee_route/by-employee/<employee_id>', methods=['GET'])
+@token_required
+@team_required(['admin', 'manager'])
+def get_employee_route_by_employee_id(employee_id):
+
+    current_emp_id = request.current_user.get('employee_id')
+    user_role = request.current_user.get('role', "")
+    tenant_id = request.current_user.get('tenant_id')
+
+    try:
+        # 1️⃣ Get latest attendance record for employee
+        shift = attendance_collection.find_one(
+            {
+                "employee_id": employee_id,
+                "tenant_id": tenant_id
+            },
+            sort=[("clock_in_time", -1)]
+        )
+
+        if not shift:
+            return jsonify({"message": "No attendance record found for this employee."}), 404
+
+        # 2️⃣ MANAGER SECURITY CHECK
+        if user_role == 'manager' and user_role != 'admin':
+            target_emp = employees_collection.find_one({"employee_id": employee_id})
+            managers_list = target_emp.get('reports_to_employee_ids', [])
+
+            if current_emp_id not in managers_list:
+                return jsonify({"message": "Access Denied"}), 403
+
+        attendance_id = shift['_id']
+
+        # 3️⃣ Get location pings
+        pings = list(db.location_pings.find(
+            {"attendance_id": attendance_id}
+        ).sort("timestamp", 1))
+
+        # 4️⃣ Build coordinates
+        coordinates_list = []
+
+        if shift.get('location_in'):
+            coordinates_list.append({
+                "lat": shift['location_in']['coordinates'][1],
+                "lng": shift['location_in']['coordinates'][0],
+                "time": shift['clock_in_time'],
+                "label": "Clock In"
+            })
+
+        for p in pings:
+            coordinates_list.append({
+                "lat": p['location']['coordinates'][1],
+                "lng": p['location']['coordinates'][0],
+                "time": p['timestamp'],
+                "label": "Ping"
+            })
+
+        if shift.get('location_out'):
+            coordinates_list.append({
+                "lat": shift['location_out']['coordinates'][1],
+                "lng": shift['location_out']['coordinates'][0],
+                "time": shift['clock_out_time'],
+                "label": "Clock Out"
+            })
+
+        return jsonify({
+            "employee_id": employee_id,
+            "attendance_id": str(attendance_id),
+            "points_captured": len(coordinates_list),
+            "coordinates": coordinates_list
+        }), 200
+
+    except Exception as e:
+        app.logger.error(f"Route error: {str(e)}")
+        return jsonify({"error": "Internal server error"}), 500
 
 if __name__ == '__main__':
     app.run(debug=True, host='0.0.0.0', port=5000)
